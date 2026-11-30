@@ -96,9 +96,10 @@ const (
 
 // compile-time type validation
 var (
-	_ fwkrh.Parser            = &OpenAIParser{}
-	_ fwkrh.ModelNameRewriter = &OpenAIParser{}
-	_ fwkrh.PriorityRewriter  = &OpenAIParser{}
+	_ fwkrh.Parser               = &OpenAIParser{}
+	_ fwkrh.ModelNameRewriter    = &OpenAIParser{}
+	_ fwkrh.PriorityRewriter     = &OpenAIParser{}
+	_ fwkrh.StreamUsageRequester = &OpenAIParser{}
 )
 
 // OpenAIParser implements the fwkrh.Parser interface for OpenAI API
@@ -249,6 +250,29 @@ func (p *OpenAIParser) RewriteModelName(payload request.MarshalablePayload, mode
 	return m, nil
 }
 
+// RequestStreamUsage sets stream_options.include_usage on a streamed chat
+// completions or completions request that does not ask for usage. The director
+// only calls this when requestHandler.requestStreamUsage is enabled.
+func (p *OpenAIParser) RequestStreamUsage(requestPath string, payload request.MarshalablePayload) (request.MarshalablePayload, bool) {
+	m, ok := payload.(request.PayloadMap)
+	if !ok || request.MatchPathSuffix(requestPath, chatCompletionsAPI+"/render") ||
+		request.MatchPathSuffix(requestPath, completionsAPI+"/render") {
+		return payload, false
+	}
+	var apiType reqcommon.APIType
+	api := determineAPITypeFromPath(requestPath)
+	switch api {
+	case chatCompletionsAPI:
+		apiType = reqcommon.APITypeChatCompletions
+	case completionsAPI:
+		apiType = reqcommon.APITypeCompletions
+	default:
+		return payload, false
+	}
+	injected, _ := reqcommon.InjectIncludeUsage(m, isStreamingRequest(api, m), apiType)
+	return m, injected
+}
+
 // RewritePriority removes any client-supplied priority from the
 // OpenAI-compatible request payload and writes the resolved EPP priority. The
 // director only calls this when priority propagation is enabled; see
@@ -349,18 +373,12 @@ func (p *OpenAIParser) parseStreamResponse(chunk []byte) (*fwkrh.ParsedResponse,
 func countStreamEvents(chunk []byte) int {
 	count := 0
 	for line := range bytes.SplitSeq(chunk, []byte("\n")) {
-		content, ok := bytes.CutPrefix(line, []byte(reqcommon.SSEDataPrefix))
-		if ok && !isStreamTerminator(content) {
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
+		if ok && !reqcommon.SSEIsDone(payload) {
 			count++
 		}
 	}
 	return count
-}
-
-// isStreamTerminator reports whether an SSE data payload is the [DONE] terminator, tolerating a
-// trailing \r left by CRLF line splitting.
-func isStreamTerminator(content []byte) bool {
-	return bytes.Equal(bytes.TrimSuffix(content, []byte("\r")), []byte(reqcommon.SSEDoneMarker))
 }
 
 func responseMediaType(headers map[string]string) string {
@@ -757,6 +775,14 @@ func parseImagesEditsRequest(body []byte, headers map[string]string) (*fwkrh.Par
 				return fmt.Errorf("invalid images edits num_inference_steps field: %w", err)
 			}
 			images.NumInferenceSteps = &steps
+		case "layers":
+			if layers, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Layers = &layers
+			}
+		case "resolution":
+			if resolution, err := strconv.ParseInt(string(value), 10, 64); err == nil {
+				images.Resolution = &resolution
+			}
 		case "stream":
 			stream, err := parseFormBool(value)
 			if err != nil {
@@ -1004,17 +1030,6 @@ func extractResponse(responseBytes []byte) (*fwkrh.ParsedResponse, error) {
 	return &fwkrh.ParsedResponse{Usage: usageFromFields(responseBody.Usage), Completion: completion}, nil
 }
 
-func extractUsage(responseBytes []byte) (*request.Usage, error) {
-	var responseBody struct {
-		Usage map[string]any `json:"usage"`
-	}
-	err := json.Unmarshal(responseBytes, &responseBody)
-	if err != nil {
-		return nil, err
-	}
-	return usageFromFields(responseBody.Usage), nil
-}
-
 // usageFromFields converts a decoded "usage" object, or returns nil when absent.
 func usageFromFields(fields map[string]any) *request.Usage {
 	if fields == nil {
@@ -1058,6 +1073,45 @@ func usageFromFields(fields map[string]any) *request.Usage {
 	return &usage
 }
 
+var (
+	usageKey = []byte(`"` + reqcommon.FieldUsage + `"`)
+	jsonNull = []byte("null")
+)
+
+// hasUsageObject reports whether payload contains a JSON "usage" property whose
+// value starts with '{'. Scanning for the quoted key checks every occurrence so
+// an earlier "usage":null cannot hide a usage object later on the same line.
+func hasUsageObject(payload []byte) bool {
+	rest := payload
+	for {
+		idx := bytes.Index(rest, usageKey)
+		if idx < 0 {
+			return false
+		}
+		rest = trimLeadingJSONSpace(rest[idx+len(usageKey):])
+		if len(rest) == 0 || rest[0] != ':' {
+			continue
+		}
+		rest = trimLeadingJSONSpace(rest[1:])
+		if len(rest) > 0 && rest[0] == '{' {
+			return true
+		}
+	}
+}
+
+func trimLeadingJSONSpace(b []byte) []byte {
+	i := 0
+	for i < len(b) {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return b[i:]
+		}
+	}
+	return nil
+}
+
 // Example message if "stream_options": {"include_usage": "true"} is included in the request:
 // data: {"id":"...","object":"text_completion","created":1739400043,"model":"small-segment-lora-0","choices":[],
 // "usage":{"prompt_tokens":7,"total_tokens":17,"completion_tokens":10}}
@@ -1084,12 +1138,12 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 	var result *request.Usage
 	lines := bytes.SplitSeq(responseBytes, []byte("\n"))
 	for line := range lines {
-		content, ok := bytes.CutPrefix(line, []byte(reqcommon.SSEDataPrefix))
+		payload, ok := reqcommon.SSEDataPayload(bytes.TrimSuffix(line, []byte("\r")))
 		if !ok {
 			continue
 		}
-		// When the stream is terminated with [DONE] or there's not any usage data, skip the line
-		if isStreamTerminator(content) || !bytes.Contains(content, []byte("usage")) {
+		// Skip [DONE] and chunks that carry no usage object (such as "usage":null).
+		if reqcommon.SSEIsDone(payload) || !hasUsageObject(payload) {
 			continue
 		}
 		var streamResponse struct {
@@ -1099,24 +1153,29 @@ func extractUsageStreaming(responseBytes []byte) *request.Usage {
 			} `json:"response"`
 			Type string `json:"type"`
 		}
-		if err := json.Unmarshal(content, &streamResponse); err != nil {
+		if err := json.Unmarshal(payload, &streamResponse); err != nil {
 			continue
 		}
 		// Standard ChatCompletion / vLLM usage format
 		if len(streamResponse.Usage) > 0 {
 			if strings.HasPrefix(streamResponse.Type, "speech.audio.") {
 				if streamResponse.Type == "speech.audio.done" {
+					if bytes.Equal(streamResponse.Usage, jsonNull) {
+						return nil
+					}
 					return extractRawUsage(streamResponse.Usage)
 				}
 				continue
 			}
-			var usage *request.Usage
-			if err := json.Unmarshal(streamResponse.Usage, &usage); err == nil && usage != nil {
-				result = usage
+			if !bytes.Equal(streamResponse.Usage, jsonNull) {
+				var usage *request.Usage
+				if err := json.Unmarshal(streamResponse.Usage, &usage); err == nil && usage != nil {
+					result = usage
+				}
 			}
 		}
 		// Responses API streaming format
-		if len(streamResponse.Response.Usage) > 0 && isResponsesTerminalEvent(streamResponse.Type) {
+		if len(streamResponse.Response.Usage) > 0 && !bytes.Equal(streamResponse.Response.Usage, jsonNull) && isResponsesTerminalEvent(streamResponse.Type) {
 			if usage := extractRawUsage(streamResponse.Response.Usage); usage != nil {
 				result = usage
 			}
@@ -1138,12 +1197,11 @@ func isResponsesTerminalEvent(eventType string) bool {
 }
 
 func extractRawUsage(raw json.RawMessage) *request.Usage {
-	jsonBytes, _ := json.Marshal(map[string]any{"usage": raw})
-	usage, err := extractUsage(jsonBytes)
-	if err != nil {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil
 	}
-	return usage
+	return usageFromFields(fields)
 }
 
 // parseFormBool parses a boolean form field with the values the model servers'
