@@ -247,6 +247,9 @@ completions prompt is already a token array). See
    - a step error wrapping `ErrBadRequest` (invalid client input) returns `400 Bad Request`;
    - an `UpstreamError` carrying a `4xx` from an upstream service (render or a worker via
      the Gateway) is forwarded with that same `4xx`, since the request was the root cause;
+   - a step error wrapping `ErrServiceUnavailable` (the `render` step could not connect to
+     the render service) returns `503 Service Unavailable` with a message that names the
+     step's service;
    - any other error, including an upstream `5xx`, returns `502 Bad Gateway`.
 
    A client disconnect is logged at verbosity `VERBOSE`, not as an error.
@@ -298,7 +301,8 @@ The coordinator drops a client-provided `kv_transfer_params` or `ec_transfer_par
 every inference route. The fields name the pod a model server pulls KV blocks or encoder
 outputs from, and `p2p-source-producer` treats a request that carries `remote_prefiller`
 as a decode request.
-A vLLM worker also reads both fields from `vllm_xargs`, `sampling_params.extra_args`, and
+A vLLM worker reads `kv_transfer_params`, `ec_transfer_params`, and
+`kv_cache_report_mode` from `vllm_xargs`, `sampling_params.extra_args`, and
 `sampling_params.vllm_xargs`, so the coordinator drops those copies too.
 On the text routes (`/v1/chat/completions`, string `/v1/completions`, `/v1/messages`,
 `/v1/responses`) the coordinator also drops `prompt_token_ids`,
@@ -473,7 +477,15 @@ requests therefore runs `prefill` and `decode` on every gRPC Generate request. T
 
 On `POST /vllm.Inference/Generate` and `POST /vllm.Inference/GenerateStream`, the
 coordinator runs `conditional-decode`, `encode`, `prefill`, and `decode` in sequence
-over HTTP/2 gRPC. On `conditional-decode`, the coordinator sends `Prefer: if-available`
+over HTTP/2 gRPC. `encode` and `prefill` call the worker's unary `Generate`.
+`conditional-decode` and `decode` call `GenerateStream` for streaming clients. For a
+client that asks for one response, they call `Generate`, unless the pipeline sets
+`force_stream`: then they call `GenerateStream` and merge the stream frames into one
+`GenerateResponse` before replying. The merge reserves bytes from
+`force_stream_buffer_size`, sized from `max_new_tokens` and `num_sequences` and capped by
+`force_stream_max_request_size`; a request that does not fit, or whose response options
+ask for prompt token ids, logprobs, or candidates, calls `Generate`. A merge that outgrows
+its reservation fails the request. On `conditional-decode`, the coordinator sends `Prefer: if-available`
 to decode and treats HTTP `412` or gRPC `FAILED_PRECONDITION` as a deferral. On a
 deferral, the pipeline continues through `encode`, `prefill`, and `decode`. The `encode`
 step runs only when the request carries `media` items. The `render`,
