@@ -36,6 +36,7 @@ import (
 	"cloud.google.com/go/aiplatform/apiv1beta1/aiplatformpb"
 	configPb "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extProcPb "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	envoyTypePb "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/go-logr/logr"
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
@@ -2333,6 +2334,84 @@ func TestDirector_HandleRequest(t *testing.T) {
 			rewrites: []*v1alpha2.InferenceModelRewrite{genericRewrite},
 		},
 		{
+			name:                    "native SGLang batched text without model",
+			reqBodyMap:              map[string]any{"text": []any{"one", "two"}},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			wantReqCtx: &handlers.RequestContext{
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantRawBodyUnchanged: true,
+		},
+		{
+			name:                    "native SGLang batched text resolved by generic rewrite",
+			reqBodyMap:              map[string]any{"text": []any{"one", "two"}},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			wantReqCtx: &handlers.RequestContext{
+				TargetModelName: genericRewriteTarget,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantMutatedBody: map[string]any{
+				"model": genericRewriteTarget,
+				"text":  []any{"one", "two"},
+			},
+			rewrites: []*v1alpha2.InferenceModelRewrite{genericRewrite},
+		},
+		{
+			name: "native SGLang batched input_ids with priority propagation",
+			reqBodyMap: map[string]any{
+				"model":     model,
+				"input_ids": []any{[]any{1, 2}, []any{3}},
+				"priority":  float64(100),
+			},
+			requestPath:             "/generate",
+			parser:                  sglanghttp.NewSGLangHTTPParser(),
+			mockAdmissionController: &mockAdmissionController{},
+			schedulerMockSetup: func(m *mockScheduler) {
+				m.scheduleResults = defaultSuccessfulScheduleResults
+			},
+			initialTargetModelName: model,
+			propagatePriority:      true,
+			wantReqCtx: &handlers.RequestContext{
+				ObjectiveKey:    objectiveName,
+				TargetModelName: model,
+				TargetPod: &fwkdl.EndpointMetadata{
+					ID:          types.NamespacedName{Namespace: "default", Name: "pod1"},
+					Address:     "192.168.1.100",
+					Port:        "8000",
+					MetricsHost: "192.168.1.100:8000",
+				},
+				TargetEndpoint: "192.168.1.100:8000,192.168.2.100:8000,192.168.4.100:8000",
+			},
+			wantMutatedBody: map[string]any{
+				"model":     model,
+				"input_ids": []any{[]any{float64(1), float64(2)}, []any{float64(3)}},
+				"priority":  float64(2),
+			},
+			inferenceObjectiveName: objectiveName,
+		},
+		{
 			name:                    "missing model field resolved by generic rewrite",
 			reqBodyMap:              map[string]any{"prompt": "p"},
 			mockAdmissionController: &mockAdmissionController{admitErr: nil},
@@ -3451,7 +3530,7 @@ func TestDirector_HandleResponseBody_ResponseSizeBytes(t *testing.T) {
 		sizes = append(sizes, resp.ResponseSizeBytes)
 	}
 	assert.Equal(t, []int{0, 0, 10}, sizes)
-	assert.Equal(t, 10, reqCtx.ResponseSize())
+	assert.Equal(t, 10, reqCtx.ResponseSize)
 }
 
 func TestDirector_HandleResponseBody_ChunkOrdering(t *testing.T) {
@@ -3824,6 +3903,54 @@ func TestDirector_ReleasesDispatchReservationAfterPreRequest(t *testing.T) {
 	_, err = dir.HandleRequest(ctx, reqCtx, parseResult.Body)
 	require.NoError(t, err)
 	require.True(t, released)
+}
+
+// TestDirector_AnsweredRequestKeepsBody covers the HandleRequest return for an
+// answered request: with priority propagation enabled, the body of a
+// conditional-decode cache miss is not rewritten.
+func TestDirector_AnsweredRequestKeepsBody(t *testing.T) {
+	endpoint := fwksched.NewEndpoint(&fwkdl.EndpointMetadata{
+		Address: "192.168.1.100",
+		Port:    "8000",
+		ID:      types.NamespacedName{Name: "pod1", Namespace: "default"},
+	}, nil, fwkdl.NewAttributes())
+	result := &fwksched.SchedulingResult{
+		PrimaryProfileName: "decode",
+		ProfileResults: map[string]*fwksched.ProfileRunResult{
+			"decode": {TargetEndpoints: []fwksched.Endpoint{endpoint}},
+		},
+	}
+	dir, ctx := newSinglePodDirector(t, result)
+	dir.requestControlPlugins = *NewConfig().WithPropagatePriority(true).WithPreRequestPlugins(&mockPreRequestPlugin{
+		name: "gate",
+		modifyFn: func(r *fwksched.InferenceRequest) {
+			fwkrh.PutConditionalDecodeDecision(r, fwkrh.ConditionalDecodeMiss)
+		},
+		produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+	})
+
+	body, err := json.Marshal(map[string]any{"model": "m", "prompt": "p", "priority": 100})
+	require.NoError(t, err)
+	reqCtx := &handlers.RequestContext{
+		Request: &handlers.Request{
+			ID: "test-answered",
+			Headers: map[string]string{
+				reqcommon.RequestIDHeaderKey: "test-answered",
+				":path":                      "/v1/completions",
+				routing.PreferHeader:         routing.PreferIfAvailable,
+			},
+			RawBody: body,
+		},
+		Parser: newOpenAIParserWithPriorityPropagation(t),
+	}
+	parseResult, err := reqCtx.Parser.ParseRequest(ctx, body, reqCtx.Request.Headers)
+	require.NoError(t, err)
+
+	got, err := dir.HandleRequest(ctx, reqCtx, parseResult.Body)
+	require.NoError(t, err)
+	assert.Equal(t, envoyTypePb.StatusCode_NoContent, got.AnswerStatus)
+	assert.False(t, parseResult.Body.Mutated, "the body of an answered request must not be rewritten")
+	assert.JSONEq(t, string(body), string(got.Request.RawBody))
 }
 
 func TestDirector_ForwardsRoutingHeadersAfterProducerTimeout(t *testing.T) {
@@ -4590,8 +4717,8 @@ func TestDirector_HandleResponseBody_CompletionAtEndOfStream(t *testing.T) {
 // TestPrepareRequest_ConditionalDecodeDefaultDeny pins the director's
 // default-deny for "Prefer: if-available" requests: after PreRequest plugins
 // run, if no plugin marked ConditionalDecodeHandledAttributeKey, the request
-// is rejected with 412. Requests either without the header or where a plugin
-// claimed the header pass through.
+// is rejected with 412. A claimed request that a plugin marked as a cache miss
+// is answered with 204. Other requests pass through.
 func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 	ctx := logutil.NewTestLoggerIntoContext(context.Background())
 
@@ -4620,12 +4747,51 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 		produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: false},
 	}
 
+	gatePlugin := func(decision fwkrh.ConditionalDecodeDecision) *mockPreRequestPlugin {
+		return &mockPreRequestPlugin{
+			name: "gate",
+			modifyFn: func(r *fwksched.InferenceRequest) {
+				fwkrh.PutConditionalDecodeDecision(r, decision)
+			},
+			produces: map[fwkplugin.DataKey]any{fwkrh.ConditionalDecodeHandledAttributeKey: fwkrh.ConditionalDecodeForward},
+		}
+	}
+
 	tests := []struct {
 		name        string
 		headers     map[string]string
 		plugins     []fwkrh.PreRequest
 		wantErrCode string
+		wantAnswer  bool
 	}{
+		{
+			name:       "conditional-decode with a plugin that reports a miss → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss)},
+			wantAnswer: true,
+		},
+		{
+			name:    "conditional-decode with a plugin that decides to forward → forward",
+			headers: map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins: []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward)},
+		},
+		{
+			name:       "a later forward decision does not replace a miss → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss), gatePlugin(fwkrh.ConditionalDecodeForward)},
+			wantAnswer: true,
+		},
+		{
+			name:       "a miss decision replaces an earlier forward → 204 answer",
+			headers:    map[string]string{routing.PreferHeader: routing.PreferIfAvailable},
+			plugins:    []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeForward), gatePlugin(fwkrh.ConditionalDecodeMiss)},
+			wantAnswer: true,
+		},
+		{
+			name:    "a miss decision without the Prefer header is ignored",
+			headers: map[string]string{},
+			plugins: []fwkrh.PreRequest{gatePlugin(fwkrh.ConditionalDecodeMiss)},
+		},
 		{
 			name:    "no Prefer header is unaffected",
 			headers: map[string]string{},
@@ -4665,7 +4831,13 @@ func TestPrepareRequest_ConditionalDecodeDefaultDeny(t *testing.T) {
 			_, err := dir.prepareRequest(ctx, reqCtx, scheduleResult)
 
 			if tt.wantErrCode == "" {
-				assert.NoError(t, err)
+				require.NoError(t, err)
+				wantStatus, wantReason := envoyTypePb.StatusCode_Empty, ""
+				if tt.wantAnswer {
+					wantStatus, wantReason = envoyTypePb.StatusCode_NoContent, handlers.AnswerReasonCacheMiss
+				}
+				assert.Equal(t, wantStatus, reqCtx.AnswerStatus)
+				assert.Equal(t, wantReason, reqCtx.AnswerReason)
 				return
 			}
 			var e errcommon.Error
@@ -4986,9 +5158,9 @@ func TestDirector_HandleResponseBody_LifecycleTimestamps(t *testing.T) {
 	require.Len(t, ps.respsOnStreaming, 1)
 	resp := ps.respsOnStreaming[0]
 	assert.Equal(t, received, resp.ReceivedTimestamp)
-	assert.Equal(t, reqCtx.FirstTokenTimestamp(), resp.FirstTokenTimestamp)
-	assert.Equal(t, reqCtx.ResponseCompleteTimestamp(), resp.CompleteTimestamp)
-	assert.Equal(t, reqCtx.ModelServerStreaming(), resp.Streaming)
+	assert.Equal(t, reqCtx.FirstTokenTimestamp, resp.FirstTokenTimestamp)
+	assert.Equal(t, reqCtx.ResponseCompleteTimestamp, resp.CompleteTimestamp)
+	assert.Equal(t, reqCtx.ModelServerStreaming, resp.Streaming)
 }
 
 func TestPrepareRequest_DataParallelRankHeader(t *testing.T) {
