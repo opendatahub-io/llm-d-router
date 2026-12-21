@@ -205,6 +205,7 @@ type PipelineConfig struct {
 	ForceStream               bool         `mapstructure:"force_stream"`
 	ForceStreamBufferSize     string       `mapstructure:"force_stream_buffer_size"`
 	ForceStreamMaxRequestSize string       `mapstructure:"force_stream_max_request_size"`
+	ForceStreamDelivery       string       `mapstructure:"force_stream_delivery"`
 	MaxStepReruns             int          `mapstructure:"max_step_reruns"`
 	Steps                     []StepConfig `mapstructure:"steps"`
 }
@@ -239,7 +240,6 @@ func Load(path string) (*Config, error) {
 	v.SetConfigFile(path)
 	v.SetEnvPrefix("COORDINATOR")
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	v.AutomaticEnv()
 
 	v.SetDefault("log_level", 2)
 	v.SetDefault("tracing", false)
@@ -270,15 +270,44 @@ func Load(path string) (*Config, error) {
 	// file or env values from the default for conflict and deprecation checks.
 	_ = v.BindEnv("pipeline." + ParamWorkerFormat)
 	_ = v.BindEnv("pipeline." + ParamUseOpenAIFormat)
+	// Unmarshal reads only keys viper knows about, and AutomaticEnv registers
+	// none, so a key with no default needs a binding for its env override.
+	_ = v.BindEnv("gateway.address")
+	_ = v.BindEnv("pipeline.kv_connector")
+	_ = v.BindEnv("pipeline.ec_connector")
 	v.SetDefault("pipeline.forward_response_headers", []string{request.DisaggregatedRevisionHeaderKey})
 	v.SetDefault("pipeline.force_stream", false)
 	v.SetDefault("pipeline.force_stream_buffer_size", "")
 	v.SetDefault("pipeline.force_stream_max_request_size", "")
+	v.SetDefault("pipeline.force_stream_delivery", "")
 	v.SetDefault("pipeline.max_step_reruns", 0)
 
 	if err := v.ReadInConfig(); err != nil {
 		return nil, fmt.Errorf("reading config: %w", err)
 	}
+	// A section with no children ("gateway:") reads as null, which hides the
+	// section's env overrides from Unmarshal. Store an empty map in its place.
+	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
+	// a key under the section.
+	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline"} {
+		if v.InConfig(section) {
+			if _, ok := v.Get(section).(map[string]any); !ok {
+				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
+			}
+			continue
+		}
+		empty := map[string]any{}
+		if parent, child, nested := strings.Cut(section, "."); nested {
+			empty[parent] = map[string]any{child: map[string]any{}}
+		} else {
+			empty[section] = map[string]any{}
+		}
+		if err := v.MergeConfigMap(empty); err != nil {
+			return nil, fmt.Errorf("reading config: %w", err)
+		}
+	}
+	// Enabled after the section checks, which must see only the file.
+	v.AutomaticEnv()
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {

@@ -57,6 +57,12 @@ const (
 	// read it, so the coordinator drops a client copy on public ingress.
 	RenderFingerprintHeaderKey = "x-render-fingerprint"
 
+	SGLangOverrideBootstrapHostHeaderKey       = "x-override-bootstrap-host"
+	SGLangOverrideBootstrapPortHeaderKey       = "x-override-bootstrap-port"
+	SGLangOverrideBootstrapRoomHeaderKey       = "x-override-bootstrap-room"
+	SGLangOverrideRoutedDPRankHeaderKey        = "x-override-routed-dp-rank"
+	SGLangOverrideDisaggPrefillDPRankHeaderKey = "x-override-disagg-prefill-dp-rank"
+
 	// DefaultFairnessID is the default fairness ID used when no ID is provided in the request.
 	// This ensures that requests without explicit fairness identifiers are still grouped and managed by the Flow Control
 	// system.
@@ -100,6 +106,7 @@ const (
 	FieldIncludeUsage         = "include_usage"          // stream_options field: emit a final usage-only frame
 	FieldContinuousUsageStats = "continuous_usage_stats" // stream_options field: vLLM emits usage on every frame
 	FieldEcho                 = "echo"
+	FieldSuffix               = "suffix"
 	FieldTruncatePromptTokens = "truncate_prompt_tokens" //#nosec G101 -- request field name, not a credential
 	FieldTruncationSide       = "truncation_side"
 	FieldAddSpecialTokens     = "add_special_tokens"
@@ -167,6 +174,10 @@ const (
 	FieldThinking              = "thinking" // Anthropic Messages thinking config
 	FieldChatTemplateThinking  = "thinking" // chat_template_kwargs reasoning switch (DeepSeek, Granite templates)
 
+	// FieldSkipReadingPrefixCache is the vLLM sampling_params field that sets
+	// whether the engine reads its prefix cache and KV connector hits.
+	FieldSkipReadingPrefixCache = "skip_reading_prefix_cache"
+
 	// SGLang bootstrap coordination fields, carried inside kv_transfer_params.
 	// The prefill pod echoes them back so the decode pod can open the bootstrap
 	// channel to it.
@@ -176,6 +187,8 @@ const (
 	// FieldRoutedDPRank is the SGLang request field naming the target
 	// data-parallel rank of a request leg.
 	FieldRoutedDPRank = "routed_dp_rank"
+	// FieldDataParallelRank is SGLang's deprecated alias for routed_dp_rank.
+	FieldDataParallelRank = "data_parallel_rank"
 	// FieldDisaggPrefillDPRank is the SGLang request field naming the data-parallel
 	// rank of the prefill worker in a P/D pair.
 	FieldDisaggPrefillDPRank = "disagg_prefill_dp_rank"
