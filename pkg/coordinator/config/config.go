@@ -191,11 +191,16 @@ func WorkerFormatFromLegacyBool(useOpenAIFormat bool) string {
 	return WorkerFormatTokens
 }
 
+const KVConnectorSGLang = "kv-sglang"
+
 type PipelineConfig struct {
 	KVConnector    string `mapstructure:"kv_connector"`
 	ECConnector    string `mapstructure:"ec_connector"`
 	WorkerProtocol string `mapstructure:"worker_protocol"`
 	WorkerFormat   string `mapstructure:"worker_format"`
+	// KVConnectorParams configures KVConnector; the connector decodes it, so
+	// unknown keys fail the pipeline build at startup.
+	KVConnectorParams map[string]any `mapstructure:"kv_connector_params"`
 	// UseOpenAIFormat maps true to WorkerFormatPassthrough and false to
 	// WorkerFormatTokens.
 	//
@@ -289,7 +294,7 @@ func Load(path string) (*Config, error) {
 	// section's env overrides from Unmarshal. Store an empty map in its place.
 	// Reject a scalar or list here: Unmarshal can miss it when an env var sets
 	// a key under the section.
-	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline"} {
+	for _, section := range []string{"server", "server.loopback", "gateway", "pipeline", "pipeline.kv_connector_params"} {
 		if v.InConfig(section) {
 			if _, ok := v.Get(section).(map[string]any); !ok {
 				return nil, fmt.Errorf("reading config: %s must be a mapping", section)
@@ -308,6 +313,10 @@ func Load(path string) (*Config, error) {
 	}
 	// Enabled after the section checks, which must see only the file.
 	v.AutomaticEnv()
+	// Other connectors reject non-empty kv_connector_params.
+	if v.GetString("pipeline.kv_connector") == KVConnectorSGLang {
+		_ = v.BindEnv("pipeline.kv_connector_params.bootstrap_port")
+	}
 
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {

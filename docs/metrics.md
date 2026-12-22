@@ -272,12 +272,12 @@ whose body reached the EPP and whose ending the EPP observes.
 
 | `outcome` | Meaning | `reason` |
 |---|---|---|
-| `completed` | The model server answered with a status below 400 and the response finished without an error event. | empty |
+| `completed` | The model server answered with a status below 400 and the response finished without an error event or SGLang gRPC error item. | empty |
 | `rejected` | Dropped before it reached a model server. | The `x-llm-d-request-dropped-reason` value sent to the client, for example `rejected-saturated` or `rejected-flow-limit`. |
 | `evicted` | Dispatched, then evicted to free capacity. | The dropped-reason value, for example `evicted`. |
 | `cancelled` | The stream was torn down before the response finished, usually because the client disconnected, either while queued or after dispatch. | `rejected-context-cancelled` if the client left while queued, otherwise empty. |
 | `deferred` | The EPP answered 204 without forwarding the request. The conditional-decode gate does this on a cache miss. Not counted in `llm_d_epp_request_error_total` or `llm_d_epp_request_total`. | Why the EPP answered: `cache_miss` for the conditional-decode gate. |
-| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event in a streamed response, classified by the status the event names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
+| `failed` | Any other error, before or after dispatch, including a 4xx or 5xx response status, a gRPC error status in the trailers, or an error event or SGLang gRPC error item in a streamed response, classified by the status it names. | The `error_code` value used by `llm_d_epp_request_error_total`. |
 
 When more than one applies, `evicted` wins over the error that ends the stream, and an error or a
 4xx or 5xx status wins over `cancelled`, unless the error only says the client left while queued.
@@ -1535,6 +1535,52 @@ load reported for a replacement endpoint with the same labels.
 *   **Release Stage:** ALPHA
 *   **Description:** Tokens currently in flight on each endpoint — uncached prompt tokens, optionally plus estimated output tokens when the producer's `addEstimatedOutputTokens` is set.
 *   **Usage:** Per-replica token pressure, a finer load signal than request count when request sizes vary widely.
+
+### P2P KV cache pulls
+
+These metrics belong to `p2p-source-producer`. They are registered only when the producer sets
+`trackInFlightPulls: true`.
+
+Source endpoint removal prunes its series. Late releases do not recreate deleted series or change
+the count reported for a replacement endpoint with the same labels.
+
+| Full metric name | Type | Labels | Notes |
+|---|---|---|---|
+| `llm_d_epp_p2p_inflight_pulls` | Gauge | `endpoint_name`, `namespace`, `producer_name` | Current pulls directed at each source endpoint. |
+| `llm_d_epp_p2p_inflight_pull_tokens` | Gauge | `endpoint_name`, `namespace`, `producer_name` | Current prompt tokens in the pulls directed at each source endpoint. |
+
+#### `llm_d_epp_p2p_inflight_pulls`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `endpoint_name`: the source endpoint (pod) name.
+    *   `namespace`: the source endpoint's namespace.
+    *   `producer_name`: the configured `p2p-source-producer` instance name.
+*   **Release Stage:** ALPHA
+*   **Description:** P2P KV cache pulls this EPP replica has directed at each source endpoint
+    that are still in flight. A pull counts from the request's `PreRequest` until its first
+    response chunk, or until its end of stream if the request ends without one. That window
+    includes the computing endpoint's queue wait and the rest of prefill, so the gauge is an
+    upper bound on the transfers in flight. A source's series stays at 0 when its count
+    returns to zero, and is removed when the source endpoint leaves the pool or is replaced.
+*   **Usage:** Pull load per source under a shared hot prefix. Sum across EPP replicas for the
+    fleet-wide count.
+
+#### `llm_d_epp_p2p_inflight_pull_tokens`
+
+*   **Type:** Gauge
+*   **Labels:**
+    *   `endpoint_name`: the source endpoint (pod) name.
+    *   `namespace`: the source endpoint's namespace.
+    *   `producer_name`: the configured `p2p-source-producer` instance name.
+*   **Release Stage:** ALPHA
+*   **Description:** Sum of the sizes of the pulls counted by `llm_d_epp_p2p_inflight_pulls`. A
+    pull's size is the prompt tokens its source holds beyond the computing endpoint, the value
+    `llm_d_epp_p2p_source_predicted_pulled_tokens` records for the request. The series stays at 0
+    when the source's pull count returns to zero, and is removed when the source endpoint leaves
+    the pool or is replaced.
+*   **Usage:** Transfer load per source. A source's send time grows with these tokens. Sum across
+    EPP replicas for the fleet-wide total.
 
 ### KV-cache index
 
