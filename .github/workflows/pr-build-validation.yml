@@ -1,0 +1,114 @@
+name: PR Build Validation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+
+jobs:
+  check-relevant-changes:
+    name: Check Relevant Changes
+    runs-on: ubuntu-latest
+    outputs:
+      relevant: ${{ steps.decide.outputs.relevant }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide relevance
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          RELEVANT='^(go\.(mod|sum)|apix/|cmd/|internal/|pkg/|version/|config/coordinator/|Dockerfile\.konflux\.|\.github/workflows/pr-build-validation\.yml|scripts/validate-build\.sh)'
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "relevant=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed_files="$(git diff --no-renames --name-only "origin/${BASE_REF}...HEAD")"
+          status=0
+          grep -Eq -- "$RELEVANT" <<< "$changed_files" || status=$?
+          case "$status" in
+            0) echo "relevant=true" >> "$GITHUB_OUTPUT" ;;
+            1) echo "relevant=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "relevance check failed with grep status $status" >&2
+              exit 1
+              ;;
+          esac
+
+  build-konflux-images:
+    name: Konflux Image (${{ matrix.image.name }})
+    needs: check-relevant-changes
+    if: needs.check-relevant-changes.outputs.relevant == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - name: coordinator
+            dockerfile: Dockerfile.konflux.coordinator
+          - name: disagg-sidecar
+            dockerfile: Dockerfile.konflux.sidecar
+          - name: endpoint-picker
+            dockerfile: Dockerfile.konflux.epp
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.0.0
+
+      - name: Build and validate image
+        env:
+          IMAGE_NAME: ${{ matrix.image.name }}
+          IMAGE_DOCKERFILE: ${{ matrix.image.dockerfile }}
+          COMMIT_SHA: ${{ github.sha }}
+          BUILD_REF: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          scripts/validate-build.sh "$IMAGE_NAME" "$IMAGE_DOCKERFILE"
+
+  summary:
+    name: Build Validation Summary
+    if: always()
+    needs: [check-relevant-changes, build-konflux-images]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check validation results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          gate="$(jq -r '."check-relevant-changes".result' <<< "$NEEDS")"
+          relevant="$(jq -r '."check-relevant-changes".outputs."relevant"' <<< "$NEEDS")"
+          if [ "$gate" != "success" ]; then
+            echo "check-relevant-changes result was '$gate'" >&2
+            exit 1
+          fi
+          if [ "$relevant" = "false" ]; then
+            expected="skipped"
+          else
+            expected="success"
+          fi
+          actual="$(jq -r '."build-konflux-images".result' <<< "$NEEDS")"
+          if [ "$actual" != "$expected" ]; then
+            echo "build-konflux-images result was '$actual', expected '$expected'" >&2
+            exit 1
+          fi
+          echo "PR build validation completed (relevant=$relevant, result=$actual)"

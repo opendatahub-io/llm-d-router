@@ -17,6 +17,9 @@ Optionally add one or more of the following kinds if applicable:
 **What this PR does / why we need it**:
 <!-- Plugin, hot-path, or core framework PRs: complete the pre-review checklist in docs/review/playbooks/prepare_a_pull_request.md. -->
 
+**Build Validation**:
+- [ ] `Build Validation Summary` passed
+
 **Which issue(s) this PR fixes**:
 <!--
 *Automatically closes linked issue when PR is merged.
